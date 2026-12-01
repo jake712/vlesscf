@@ -11,11 +11,11 @@
 #   -d <域名>   你的 CF 域名 (填了会生成完整分享链接)
 #
 # 管理命令 (部署完成后):
-#   xctl info                              查看配置 + 输出全部节点链接
-#   xctl replips <IP1> <IP2> ...           快捷替换整个IP池并输出新CDN链接
-#   xctl replips                           粘贴整页优选IP页面, 自动只提取IP
-#   xctl replips -f <文件>                 从文件读取并提取IP
-#   xctl setips <IP>                       追加单个IP
+#   xctl info                       查看配置 + 输出全部节点链接
+#   xctl replips <IP1> <IP2> ...    快捷替换整个IP池并输出新CDN链接
+#   xctl replips                    粘贴整页优选IP页面, 自动只提取IP (连续两次回车结束)
+#   xctl replips -f <文件>          从文件读取并提取IP
+#   xctl setips <IP>                追加单个IP
 #   xctl setport|setpath|setdomain|newuuid|start|stop|restart|status|log
 # =========================================================================
 set -e
@@ -73,8 +73,8 @@ rm -rf /tmp/xrayzip /tmp/xraybin
 echo -e "${CYAN}✔ Xray 已安装: $(/usr/local/bin/xray version | head -n1)${PLAIN}"
 
 # ===== [3.5/6] 常见 CF 入口 IP 备选池 =====
-# 注: 这些是通用示例 IP, 最有效的是用 CloudflareSpeedTest 或
-#     https://cf.vvhan.com/ 实测结果, 用 xctl replips 快捷替换
+# 注: 这些是通用示例 IP, 最有效的是用 https://cf.vvhan.com/ 实测结果,
+#     用 xctl replips 粘贴整页快捷替换
 echo -e "${YELLOW}[3.5/6] 初始化优选 IP 列表 (可稍后用 xctl replips 快捷更新)...${PLAIN}"
 if [ ! -s /etc/xray/cdn_ips.txt ]; then
 cat > /etc/xray/cdn_ips.txt <<'EOF'
@@ -153,12 +153,13 @@ SEOF
 sed -i 's/\r$//' /etc/init.d/xray
 chmod +x /etc/init.d/xray
 
-# ---------- 新版 xctl: 含 replips (快捷替换IP池 + 整页自动抽取IP) ----------
+# ---------- 新版 xctl: replips (快捷替换IP池 + 整页自动抽取IP, 连续两次回车结束) ----------
 cat > /usr/local/bin/xctl <<'XEOF'
 #!/bin/sh
 # ============================================================
 # xctl - Xray VLESS+WS 管理命令 (Alpine)
-# 功能: replips 快捷替换优选IP(支持整页文本自动抽取IP)并输出全部CDN链接
+# replips: 快捷替换优选IP(支持粘贴整页自动抽取IP), 输出全部CDN链接
+# 粘贴结束方式: 连续按两次回车 (页面中的单个空行不会截断)
 # ============================================================
 INFO=/etc/xray/info.env
 CONF=/etc/xray/config.json
@@ -185,18 +186,14 @@ print_links() {
         echo -e "${YELLOW}  ⚠ 尚未设置域名, 用 xctl setdomain <域名> 补填${PLAIN}"
     fi
     echo ""
-
-    # [0] 域名版: 跟随 CNAME 优选池自动切换 (推荐)
     if [ "$DOMAIN" != "YOUR_CF_DOMAIN" ]; then
         echo -e "${YELLOW}[0] 域名版 (跟随 DNS/CNAME 优选池, 自动更新, 推荐)${PLAIN}"
         echo -e "${CYAN}$(make_link "$DOMAIN" "CDN-域名版")${PLAIN}"
         echo ""
     fi
-
-    # [1..N] 优选 IP 批量版
     if [ -s "$IPLIST" ]; then
         N=$(grep -c . "$IPLIST")
-        echo -e "${YELLOW}[优选 IP 批量节点] 共 ${N} 条 (导入手机实测延迟, 留最快的)${PLAIN}"
+        echo -e "${YELLOW}[优选 IP 批量节点] 共 ${N} 条${PLAIN}"
         i=1
         while read -r ip; do
             [ -z "$ip" ] && continue
@@ -207,27 +204,40 @@ print_links() {
     else
         echo -e "${YELLOW}⚠ 未找到 ${IPLIST}, 用 xctl replips 或 xctl setips 添加优选 IP${PLAIN}"
     fi
-
     echo ""
-    echo -e "${YELLOW}提示: 所有节点 SNI/Host 均为 ${DOMAIN}, 仅入口不同; CF 按域名回源, 任选最快的使用${PLAIN}"
-    echo -e "${YELLOW}提示: xctl replips 可直接粘贴整页优选IP页面(如 cf.vvhan.com), 自动只留IP${PLAIN}"
+    echo -e "${YELLOW}提示: 所有节点 SNI/Host 均为 ${DOMAIN}, 仅入口不同; 换IP池无需重启xray${PLAIN}"
+    echo -e "${YELLOW}提示: xctl replips 可直接粘贴整页优选IP页面, 连续两次回车结束${PLAIN}"
     echo ""
 }
 
-# 清洗 IP 列表: 去空行/注释/重复
 clean_iplist() {
     TMP=$(mktemp)
     grep -Ev '^\s*(#|$)' "$IPLIST" 2>/dev/null | awk '!seen[$0]++' > "$TMP" && mv "$TMP" "$IPLIST"
     chmod 600 "$IPLIST"
 }
 
+# 多行读取: 连续两次回车结束, 单个空行跳过继续
+read_multiline() {
+    # $1 = 目标输出文件
+    : > "$1"
+    EMPTY=0
+    while IFS= read -r line; do
+        if [ -z "$line" ]; then
+            EMPTY=$((EMPTY+1))
+            [ "$EMPTY" -ge 2 ] && break
+            continue
+        fi
+        EMPTY=0
+        echo "$line" >> "$1"
+    done
+}
+
 case "$1" in
     info) print_links ;;
 
     replips)
-        # 快捷替换整个IP池 (支持从任意混杂文本中自动抽取IP地址)
         # 用法1: xctl replips 1.2.3.4 5.6.7.8 ...   (命令行直接替换)
-        # 用法2: xctl replips                        (粘贴整页文本, 自动只留IP)
+        # 用法2: xctl replips                        (粘贴整页文本, 连续两次回车结束)
         # 用法3: xctl replips -f /path/file.txt      (从文件读取)
         BAK="${IPLIST}.bak"
         [ -s "$IPLIST" ] && cp "$IPLIST" "$BAK"
@@ -238,17 +248,15 @@ case "$1" in
             printf '%s\n' "$@" > /tmp/replips_raw.txt
             SRC="/tmp/replips_raw.txt"
         else
-            echo "粘贴页面内容 (整页复制即可, 脚本自动只留IP, 结束按 Ctrl+D):"
-            cat > /tmp/replips_raw.txt
+            echo "粘贴页面内容 (整页复制即可, 脚本自动只留IP, 连续按两次回车结束):"
+            read_multiline /tmp/replips_raw.txt
             SRC="/tmp/replips_raw.txt"
         fi
 
-        # 核心清洗: 从混杂文本中抽取所有 IPv4/IPv6, 去空行/去重/排除常见干扰项
+        # 核心清洗: 从混杂文本中抽取 IPv4/IPv6, 排除时间戳/干扰项, 去重
         TMP=$(mktemp)
         {
-            # IPv4 (含混在中文/表格文字中的)
             grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "$SRC" 2>/dev/null
-            # IPv6 (含冒号十六进制段, 排除时间戳如 12:15)
             grep -oE '\b([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b' "$SRC" 2>/dev/null \
                 | grep -vE '^[0-9]{1,2}:[0-9]{2}$'
         } | grep -Ev '^(0\.0\.0\.0|127\.|255\.|8\.8\.8\.8$|1\.1\.1\.1$)' \
@@ -267,15 +275,15 @@ case "$1" in
 
     setips)
         if [ -n "$2" ]; then
-            # 单个追加: xctl setips 1.2.3.4
             echo "$2" >> "$IPLIST"
             clean_iplist
             echo -e "${GREEN}✔ 已追加 $2, 当前列表:${PLAIN}"
             cat "$IPLIST"
         else
-            # 交互式追加: 每行一个 IP, Ctrl+D 结束
-            echo "追加 IP (每行一个, 结束按 Ctrl+D):"
-            cat >> "$IPLIST"
+            echo "追加 IP (每行一个, 连续按两次回车结束):"
+            read_multiline /tmp/setips_raw.txt
+            cat /tmp/setips_raw.txt >> "$IPLIST"
+            rm -f /tmp/setips_raw.txt
             clean_iplist
             echo -e "${GREEN}✔ 已保存, 当前列表 ($(grep -c . "$IPLIST") 条):${PLAIN}"
             cat "$IPLIST"
@@ -289,7 +297,7 @@ case "$1" in
         sed -i "s/\"port\": ${VPORT}/\"port\": $2/" "$CONF"
         sed -i "s/^VPORT=.*/VPORT=$2/" "$INFO"; . "$INFO"
         rc-service xray restart
-        echo -e "${GREEN}✔ 端口已改为 $2, 记得同步修改 CF Origin Rules 的目标端口${PLAIN}"
+        echo -e "${GREEN}✔ 端口已改为 $2, 记得同步修改 CF Origin Rules 目标端口${PLAIN}"
         print_links
     ;;
 
@@ -327,8 +335,8 @@ case "$1" in
     *)
         echo "用法:"
         echo "  xctl info                       查看配置 + 全部节点链接"
-        echo "  xctl replips <IP1> <IP2> ...    快捷替换整个IP池并输出新CDN链接"
-        echo "  xctl replips                    粘贴整页优选IP页面, 自动只提取IP"
+        echo "  xctl replips <IP1> <IP2> ...    快捷替换IP池并输出新CDN链接"
+        echo "  xctl replips                    粘贴整页优选IP页面, 自动只提取IP (连续两次回车结束)"
         echo "  xctl replips -f <文件>          从文件读取并提取IP"
         echo "  xctl setips <IP>                追加单个IP"
         echo "  xctl setport <端口>             修改监听端口"
@@ -374,10 +382,10 @@ echo -e "     目标端口改写为: ${VPORT}"
 echo -e "  4. NAT 面板: 转发 外部${VPORT}/TCP -> 容器${VPORT}/TCP (同端口最省事)"
 echo -e "  5. 客户端: 连 域名:443, VLESS+WS+TLS, path=${WSPATH}"
 echo -e "${YELLOW}[优选 IP 快捷更新]${PLAIN}"
-echo -e "  · xctl replips                     粘贴 cf.vvhan.com 整页, 自动只提取IP并输出新链接"
+echo -e "  · xctl replips                     粘贴 cf.vvhan.com 整页, 连续两次回车结束, 自动只留IP并输出新链接"
 echo -e "  · xctl replips 1.2.3.4 5.6.7.8     命令行直接替换"
 echo -e "  · xctl replips -f /tmp/ips.txt     从文件导入"
-echo -e "  · 更换IP池无需重启 xray, 换完即用"
+echo -e "  · 更换IP池无需重启 xray, 换完即用; 旧列表自动备份为 cdn_ips.txt.bak"
 echo -e "${YELLOW}[别忘了] 先 warp o 关掉 WARP 全局再测试!${PLAIN}"
 echo -e "${GREEN}========================================================${PLAIN}"
 xctl info
