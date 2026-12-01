@@ -1,165 +1,9 @@
-#!/bin/sh
-# =========================================================================
-# Xray VLESS+WebSocket Alpine 一键部署脚本 (优选IP批量节点版 · 完全修改版)
-# 用途: IPv4被墙时借 Cloudflare CDN 接收入站 (NAT VPS / LXC 适用)
-# 架构: 客户端 -> CF(:443, 优选IP入口) -> 本机VLESS+WS -> 出网
-#
-# 选项:
-#   -p <端口>   Xray 监听端口 (默认 2053; NAT VPS 建议用转发范围内端口)
-#   -u <UUID>   自定义 UUID (默认自动生成)
-#   -w <路径>   自定义 WS 路径 (默认随机)
-#   -d <域名>   你的 CF 域名 (填了会生成完整分享链接)
-#
-# 管理命令 (部署完成后):
-#   xctl info                       查看配置 + 输出全部节点链接
-#   xctl replips <IP1> <IP2> ...    快捷替换整个IP池并输出新CDN链接
-#   xctl replips                    粘贴整页优选IP页面, 自动只提取IP (连续两次回车结束)
-#   xctl replips -f <文件>          从文件读取并提取IP
-#   xctl setips <IP>                追加单个IP
-#   xctl setport|setpath|setdomain|newuuid|start|stop|restart|status|log
-# =========================================================================
-set -e
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; PLAIN='\033[0m'
-
-CPORT=""; CUUID=""; CPATH=""; CDOMAIN=""
-while getopts "p:u:w:d:h" opt; do
-    case $opt in
-        p) CPORT=$OPTARG ;;
-        u) CUUID=$OPTARG ;;
-        w) CPATH=$OPTARG ;;
-        d) CDOMAIN=$OPTARG ;;
-        h) echo "用法: $0 [-p 端口] [-u UUID] [-w WS路径] [-d 你的CF域名]"; exit 0 ;;
-        *) echo "未知选项"; exit 1 ;;
-    esac
-done
-
-[ "$(id -u)" = "0" ] || { echo -e "${RED}请用 root 运行${PLAIN}"; exit 1; }
-command -v apk >/dev/null 2>&1 || { echo -e "${RED}仅支持 Alpine Linux${PLAIN}"; exit 1; }
-
-echo -e "${GREEN}=== Xray VLESS+WS 部署开始 (Alpine / NAT VPS / CF CDN) ===${PLAIN}"
-
-# ===== [1/6] 依赖 =====
-echo -e "${YELLOW}[1/6] 安装依赖...${PLAIN}"
-if ! grep -q "nameserver" /etc/resolv.conf 2>/dev/null; then
-    printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > /etc/resolv.conf
-fi
-apk update -q
-apk add --no-cache curl unzip openrc
-
-# ===== [2/6] 参数生成 =====
-echo -e "${YELLOW}[2/6] 生成端口 / UUID / WS路径...${PLAIN}"
-VPORT="${CPORT:-2053}"
-UUID="${CUUID:-$(cat /proc/sys/kernel/random/uuid)}"
-WSPATH="${CPATH:-/$(head -c 8 /dev/urandom | cksum | awk '{print $1}')}"
-case "$WSPATH" in */) WSPATH="${WSPATH%/}" ;; esac
-echo -e "${CYAN}✔ 端口: ${VPORT} (TCP) | UUID: ${UUID} | WS路径: ${WSPATH}${PLAIN}"
-
-# ===== [3/6] 下载 Xray-core =====
-echo -e "${YELLOW}[3/6] 下载 Xray-core...${PLAIN}"
-ARCH=$(uname -m); case "$ARCH" in aarch64|arm64) XA="arm64-v8a" ;; *) XA="64" ;; esac
-XURL="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${XA}.zip"
-rm -rf /tmp/xrayzip /tmp/xraybin
-mkdir -p /tmp/xraybin /usr/local/bin /etc/xray /var/log
-DL_OK=0
-for u in "$XURL" "https://ghfast.top/$XURL" "https://gh-proxy.com/$XURL"; do
-    if curl -fsSL --max-time 90 -o /tmp/xrayzip "$u"; then DL_OK=1; break; fi
-done
-[ "$DL_OK" = "1" ] && [ -s /tmp/xrayzip ] || { echo -e "${RED}Xray 下载失败${PLAIN}"; exit 1; }
-unzip -qo /tmp/xrayzip -d /tmp/xraybin
-[ -s /tmp/xraybin/xray ] || { echo -e "${RED}解压失败, 未找到 xray 二进制${PLAIN}"; exit 1; }
-mv /tmp/xraybin/xray /usr/local/bin/xray
-chmod 755 /usr/local/bin/xray
-rm -rf /tmp/xrayzip /tmp/xraybin
-echo -e "${CYAN}✔ Xray 已安装: $(/usr/local/bin/xray version | head -n1)${PLAIN}"
-
-# ===== [3.5/6] 常见 CF 入口 IP 备选池 =====
-# 注: 这些是通用示例 IP, 最有效的是用 https://cf.vvhan.com/ 实测结果,
-#     用 xctl replips 粘贴整页快捷替换
-echo -e "${YELLOW}[3.5/6] 初始化优选 IP 列表 (可稍后用 xctl replips 快捷更新)...${PLAIN}"
-if [ ! -s /etc/xray/cdn_ips.txt ]; then
-cat > /etc/xray/cdn_ips.txt <<'EOF'
-104.16.43.2
-104.16.160.3
-104.17.147.22
-104.18.32.115
-104.19.95.1
-172.64.32.5
-172.67.68.167
-162.159.135.7
-162.159.152.4
-141.101.115.1
-190.93.246.1
-108.162.236.1
-EOF
-fi
-chmod 600 /etc/xray/cdn_ips.txt
-
-# ===== [4/6] 配置文件 (VLESS+WS, 无TLS, TLS由CF终结) =====
-echo -e "${YELLOW}[4/6] 写入配置...${PLAIN}"
-cat > /etc/xray/config.json <<EOF
-{
-  "log": {
-    "loglevel": "warning",
-    "access": "/var/log/xray-access.log",
-    "error": "/var/log/xray-error.log"
-  },
-  "inbounds": [
-    {
-      "port": ${VPORT},
-      "listen": "0.0.0.0",
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          { "id": "${UUID}", "level": 0 }
-        ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "ws",
-        "wsSettings": { "path": "${WSPATH}" }
-      }
-    }
-  ],
-  "outbounds": [
-    { "protocol": "freedom", "tag": "direct" },
-    { "protocol": "blackhole", "tag": "block" }
-  ]
-}
-EOF
-chmod 600 /etc/xray/config.json
-
-cat > /etc/xray/info.env <<EOF
-VPORT=${VPORT}
-UUID=${UUID}
-WSPATH=${WSPATH}
-DOMAIN=${CDOMAIN:-YOUR_CF_DOMAIN}
-EOF
-chmod 600 /etc/xray/info.env
-
-# ===== [5/6] OpenRC 服务单元 + 管理命令 =====
-echo -e "${YELLOW}[5/6] 写入服务单元与管理命令...${PLAIN}"
-cat > /etc/init.d/xray <<'SEOF'
-#!/sbin/openrc-run
-name="xray"
-description="Xray VLESS+WS server"
-command="/usr/local/bin/xray"
-command_args="run -c /etc/xray/config.json"
-command_background="yes"
-pidfile="/run/xray.pid"
-output_log="/var/log/xray.log"
-error_log="/var/log/xray.log"
-depend() { need net; }
-SEOF
-sed -i 's/\r$//' /etc/init.d/xray
-chmod +x /etc/init.d/xray
-
-# ---------- 新版 xctl: replips (快捷替换IP池 + 整页自动抽取IP, 连续两次回车结束) ----------
-cat > /usr/local/bin/xctl <<'XEOF'
+cat > /usr/local/bin/xset <<'XEOF'
 #!/bin/sh
 # ============================================================
-# xctl - Xray VLESS+WS 管理命令 (Alpine)
-# replips: 快捷替换优选IP(支持粘贴整页自动抽取IP), 输出全部CDN链接
-# 粘贴结束方式: 连续按两次回车 (页面中的单个空行不会截断)
+# xset - Xray VLESS+WS 管理命令 (Alpine)
+# 直接运行 xset 显示交互式选单; 子命令用法照旧
+# reip: 快捷替换优选IP(支持粘贴整页自动抽取IP), 连续两次回车结束
 # ============================================================
 INFO=/etc/xray/info.env
 CONF=/etc/xray/config.json
@@ -171,7 +15,6 @@ GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; RED='\033[0;31m'; PL
 . "$INFO"
 
 make_link() {
-    # $1=入口IP或域名 $2=节点名
     echo "vless://${UUID}@$1:443?encryption=none&security=tls&sni=${DOMAIN}&fp=chrome&type=ws&host=${DOMAIN}&path=${WSPATH}#$2"
 }
 
@@ -183,11 +26,11 @@ print_links() {
     echo -e " WS路径 : ${CYAN}${WSPATH}${PLAIN}"
     echo -e " 域名   : ${CYAN}${DOMAIN}${PLAIN}"
     if [ "$DOMAIN" = "YOUR_CF_DOMAIN" ]; then
-        echo -e "${YELLOW}  ⚠ 尚未设置域名, 用 xctl setdomain <域名> 补填${PLAIN}"
+        echo -e "${YELLOW}  ⚠ 尚未设置域名${PLAIN}"
     fi
     echo ""
     if [ "$DOMAIN" != "YOUR_CF_DOMAIN" ]; then
-        echo -e "${YELLOW}[0] 域名版 (跟随 DNS/CNAME 优选池, 自动更新, 推荐)${PLAIN}"
+        echo -e "${YELLOW}[0] 域名版 (跟随 DNS/CNAME 优选池, 推荐)${PLAIN}"
         echo -e "${CYAN}$(make_link "$DOMAIN" "CDN-域名版")${PLAIN}"
         echo ""
     fi
@@ -201,12 +44,7 @@ print_links() {
             echo -e "${CYAN}$(make_link "$ip" "CDN-${i}-${ip}")${PLAIN}"
             i=$((i+1))
         done < "$IPLIST"
-    else
-        echo -e "${YELLOW}⚠ 未找到 ${IPLIST}, 用 xctl replips 或 xctl setips 添加优选 IP${PLAIN}"
     fi
-    echo ""
-    echo -e "${YELLOW}提示: 所有节点 SNI/Host 均为 ${DOMAIN}, 仅入口不同; 换IP池无需重启xray${PLAIN}"
-    echo -e "${YELLOW}提示: xctl replips 可直接粘贴整页优选IP页面, 连续两次回车结束${PLAIN}"
     echo ""
 }
 
@@ -216,9 +54,7 @@ clean_iplist() {
     chmod 600 "$IPLIST"
 }
 
-# 多行读取: 连续两次回车结束, 单个空行跳过继续
 read_multiline() {
-    # $1 = 目标输出文件
     : > "$1"
     EMPTY=0
     while IFS= read -r line; do
@@ -232,44 +68,149 @@ read_multiline() {
     done
 }
 
+extract_ips() {
+    {
+        grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "$1" 2>/dev/null
+        grep -oE '\b([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b' "$1" 2>/dev/null \
+            | grep -vE '^[0-9]{1,2}:[0-9]{2}$'
+    } | grep -Ev '^(0\.0\.0\.0|127\.|255\.|8\.8\.8\.8$|1\.1\.1\.1$)' \
+      | awk '!seen[$0]++'
+}
+
+# ---------- 交互式选单 ----------
+show_menu() {
+    echo ""
+    echo -e "${GREEN}========================================${PLAIN}"
+    echo -e "${GREEN}   Xray VLESS+WS 管理选单  (xset)${PLAIN}"
+    echo -e "${GREEN}========================================${PLAIN}"
+    echo -e " 端口: ${CYAN}${VPORT}${PLAIN}  域名: ${CYAN}${DOMAIN}${PLAIN}  IP池: ${CYAN}$( [ -s "$IPLIST" ] && grep -c . "$IPLIST" || echo 0 ) 条${PLAIN}"
+    echo -e "${GREEN}----------------------------------------${PLAIN}"
+    echo -e " ${CYAN}1${PLAIN}) 查看全部节点链接      (info)"
+    echo -e " ${CYAN}2${PLAIN}) 粘贴整页换IP池        (reip)"
+    echo -e " ${CYAN}3${PLAIN}) 命令行/IP列表替换IP池  (reip <IP>)"
+    echo -e " ${CYAN}4${PLAIN}) 追加单个IP            (setips)"
+    echo -e " ${CYAN}5${PLAIN}) 修改监听端口          (setport)"
+    echo -e " ${CYAN}6${PLAIN}) 修改WS路径            (setpath)"
+    echo -e " ${CYAN}7${PLAIN}) 设置CF域名            (setdomain)"
+    echo -e " ${CYAN}8${PLAIN}) 重新生成UUID          (newuuid)"
+    echo -e " ${CYAN}9${PLAIN}) 启动服务              (start)"
+    echo -e " ${CYAN}10${PLAIN}) 停止服务             (stop)"
+    echo -e " ${CYAN}11${PLAIN}) 重启服务             (restart)"
+    echo -e " ${CYAN}12${PLAIN}) 查看服务状态         (status)"
+    echo -e " ${CYAN}13${PLAIN}) 查看日志             (log)"
+    echo -e " ${CYAN}0${PLAIN}) 退出"
+    echo -e "${GREEN}----------------------------------------${PLAIN}"
+    printf "请选择 [0-13]: "
+}
+
+# ---------- 交互式 reip: 询问IP或粘贴 ----------
+menu_reip() {
+    echo ""
+    echo -e "${YELLOW}[1] 粘贴整页优选IP页面 (自动抽取IP)${PLAIN}"
+    echo -e "${YELLOW}[2] 手动输入IP (每行一个)${PLAIN}"
+    echo -e "${YELLOW}[3] 从文件导入 (输入文件路径)${PLAIN}"
+    printf "请选择 [1-3]: "
+    read -r m
+    BAK="${IPLIST}.bak"
+    [ -s "$IPLIST" ] && cp "$IPLIST" "$BAK"
+    case "$m" in
+        2)
+            echo "输入IP (每行一个, 连续按两次回车结束):"
+            read_multiline /tmp/reip_raw.txt
+            SRC="/tmp/reip_raw.txt"
+            ;;
+        3)
+            printf "文件路径: "
+            read -r fp
+            [ -s "$fp" ] || { echo -e "${RED}文件不存在或为空${PLAIN}"; return 1; }
+            SRC="$fp"
+            ;;
+        *)
+            echo "粘贴页面内容 (整页复制即可, 连续按两次回车结束):"
+            read_multiline /tmp/reip_raw.txt
+            SRC="/tmp/reip_raw.txt"
+            ;;
+    esac
+    TMP=$(mktemp)
+    extract_ips "$SRC" > "$TMP"
+    [ -s "$TMP" ] || { echo -e "${RED}未提取到任何IP, 已保留原列表${PLAIN}"; rm -f "$TMP"; return 1; }
+    mv "$TMP" "$IPLIST"; chmod 600 "$IPLIST"
+    echo -e "${GREEN}✔ 已提取 $(grep -c . "$IPLIST") 条 IP (备份: ${BAK})${PLAIN}"
+    print_links
+}
+
+# 交互模式下带提示的输入
+ask() {
+    printf "%s" "$1"
+    read -r ans
+    echo "$ans"
+}
+
 case "$1" in
+    "")  # ---- 无参数: 进入交互选单循环 ----
+        while true; do
+            show_menu
+            read -r choice
+            case "$choice" in
+                1) print_links ;;
+                2) menu_reip ;;
+                3)
+                    printf "输入IP (空格分隔多个): "
+                    read -r ips
+                    [ -n "$ips" ] && xset reip $ips || echo -e "${RED}未输入IP${PLAIN}"
+                    ;;
+                4)
+                    printf "要追加的IP: "
+                    read -r ip
+                    [ -n "$ip" ] && xset setips "$ip" || echo -e "${RED}未输入IP${PLAIN}"
+                    ;;
+                5) p=$(ask "新端口: "); [ -n "$p" ] && xset setport "$p" ;;
+                6) p=$(ask "新WS路径(如/abc): "); [ -n "$p" ] && xset setpath "$p" ;;
+                7) p=$(ask "CF域名: "); [ -n "$p" ] && xset setdomain "$p" ;;
+                8) xset newuuid ;;
+                9) xset start ;;
+                10) xset stop ;;
+                11) xset restart ;;
+                12) xset status ;;
+                13) xset log ;;
+                0) echo "再见!"; exit 0 ;;
+                *) echo -e "${RED}无效选择${PLAIN}" ;;
+            esac
+            echo ""
+            printf "按回车返回选单 (q退出): "
+            read -r again
+            [ "$again" = "q" ] && { echo "再见!"; exit 0; }
+        done
+        ;;
+
     info) print_links ;;
 
-    replips)
-        # 用法1: xctl replips 1.2.3.4 5.6.7.8 ...   (命令行直接替换)
-        # 用法2: xctl replips                        (粘贴整页文本, 连续两次回车结束)
-        # 用法3: xctl replips -f /path/file.txt      (从文件读取)
+    reip|replips)
         BAK="${IPLIST}.bak"
         [ -s "$IPLIST" ] && cp "$IPLIST" "$BAK"
-
         if [ "$2" = "-f" ] && [ -s "$3" ]; then
             SRC="$3"
         elif [ -n "$2" ]; then
-            printf '%s\n' "$@" > /tmp/replips_raw.txt
-            SRC="/tmp/replips_raw.txt"
+            printf '%s\n' "$@" > /tmp/reip_raw.txt
+            if [ -z "$(extract_ips /tmp/reip_raw.txt | head -n1)" ]; then
+                echo -e "${YELLOW}⚠ 参数中未检测到IP, 自动切换为粘贴模式${PLAIN}"
+                echo "粘贴页面内容 (整页复制即可, 连续按两次回车结束):"
+                read_multiline /tmp/reip_raw.txt
+            fi
+            SRC="/tmp/reip_raw.txt"
         else
             echo "粘贴页面内容 (整页复制即可, 脚本自动只留IP, 连续按两次回车结束):"
-            read_multiline /tmp/replips_raw.txt
-            SRC="/tmp/replips_raw.txt"
+            read_multiline /tmp/reip_raw.txt
+            SRC="/tmp/reip_raw.txt"
         fi
-
-        # 核心清洗: 从混杂文本中抽取 IPv4/IPv6, 排除时间戳/干扰项, 去重
         TMP=$(mktemp)
-        {
-            grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "$SRC" 2>/dev/null
-            grep -oE '\b([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b' "$SRC" 2>/dev/null \
-                | grep -vE '^[0-9]{1,2}:[0-9]{2}$'
-        } | grep -Ev '^(0\.0\.0\.0|127\.|255\.|8\.8\.8\.8$|1\.1\.1\.1$)' \
-          | awk '!seen[$0]++' > "$TMP"
-
-        [ -s "$TMP" ] || { echo -e "${RED}未从输入中提取到任何IP, 已保留原列表${PLAIN}"; rm -f "$TMP" /tmp/replips_raw.txt; exit 1; }
+        extract_ips "$SRC" > "$TMP"
+        [ -s "$TMP" ] || { echo -e "${RED}未从输入中提取到任何IP, 已保留原列表${PLAIN}"; rm -f "$TMP" /tmp/reip_raw.txt; exit 1; }
         mv "$TMP" "$IPLIST"; chmod 600 "$IPLIST"
-        rm -f /tmp/replips_raw.txt
-
-        echo -e "${GREEN}✔ 已从文本中提取 $(grep -c . "$IPLIST") 条 IP (旧列表备份: ${BAK})${PLAIN}"
+        rm -f /tmp/reip_raw.txt
+        echo -e "${GREEN}✔ 已提取 $(grep -c . "$IPLIST") 条 IP (旧列表备份: ${BAK})${PLAIN}"
         echo -e "${YELLOW}提取结果:${PLAIN}"
         cat "$IPLIST"
-        echo ""
         print_links
     ;;
 
@@ -277,7 +218,7 @@ case "$1" in
         if [ -n "$2" ]; then
             echo "$2" >> "$IPLIST"
             clean_iplist
-            echo -e "${GREEN}✔ 已追加 $2, 当前列表:${PLAIN}"
+            echo -e "${GREEN}✔ 已追加 $2, 当前列表 ($(grep -c . "$IPLIST") 条):${PLAIN}"
             cat "$IPLIST"
         else
             echo "追加 IP (每行一个, 连续按两次回车结束):"
@@ -292,17 +233,17 @@ case "$1" in
     ;;
 
     setport)
-        [ -n "$2" ] || { echo "用法: xctl setport <端口>"; exit 1; }
+        [ -n "$2" ] || { echo "用法: xset setport <端口>"; exit 1; }
         case "$2" in ''|*[!0-9]*) echo "端口必须是纯数字"; exit 1 ;; esac
         sed -i "s/\"port\": ${VPORT}/\"port\": $2/" "$CONF"
         sed -i "s/^VPORT=.*/VPORT=$2/" "$INFO"; . "$INFO"
         rc-service xray restart
-        echo -e "${GREEN}✔ 端口已改为 $2, 记得同步修改 CF Origin Rules 目标端口${PLAIN}"
+        echo -e "${GREEN}✔ 端口已改为 $2${PLAIN}"
         print_links
     ;;
 
     setpath)
-        [ -n "$2" ] || { echo "用法: xctl setpath /xxxx"; exit 1; }
+        [ -n "$2" ] || { echo "用法: xset setpath /xxxx"; exit 1; }
         sed -i "s|\"path\": \"${WSPATH}\"|\"path\": \"$2\"|" "$CONF"
         sed -i "s|^WSPATH=.*|WSPATH=$2|" "$INFO"; . "$INFO"
         rc-service xray restart
@@ -310,7 +251,7 @@ case "$1" in
     ;;
 
     setdomain)
-        [ -n "$2" ] || { echo "用法: xctl setdomain <域名>"; exit 1; }
+        [ -n "$2" ] || { echo "用法: xset setdomain <域名>"; exit 1; }
         case "$2" in *[!0-9a-zA-Z.-]*) echo "域名含非法字符"; exit 1 ;; esac
         sed -i "s/^DOMAIN=.*/DOMAIN=$2/" "$INFO"; . "$INFO"
         echo -e "${GREEN}✔ 域名已更新${PLAIN}"; print_links
@@ -321,7 +262,7 @@ case "$1" in
         sed -i "s/\"id\": \"${UUID}\"/\"id\": \"${NU}\"/" "$CONF"
         sed -i "s/^UUID=.*/UUID=${NU}/" "$INFO"; . "$INFO"
         rc-service xray restart
-        echo -e "${GREEN}✔ UUID 已更新 (所有节点链接随之变化)${PLAIN}"; print_links
+        echo -e "${GREEN}✔ UUID 已更新${PLAIN}"; print_links
     ;;
 
     start|stop|restart|status)
@@ -333,59 +274,17 @@ case "$1" in
     ;;
 
     *)
-        echo "用法:"
-        echo "  xctl info                       查看配置 + 全部节点链接"
-        echo "  xctl replips <IP1> <IP2> ...    快捷替换IP池并输出新CDN链接"
-        echo "  xctl replips                    粘贴整页优选IP页面, 自动只提取IP (连续两次回车结束)"
-        echo "  xctl replips -f <文件>          从文件读取并提取IP"
-        echo "  xctl setips <IP>                追加单个IP"
-        echo "  xctl setport <端口>             修改监听端口"
-        echo "  xctl setpath /xx                修改WS路径"
-        echo "  xctl setdomain <域名>           设置CF域名"
-        echo "  xctl newuuid                    重新生成UUID"
-        echo "  xctl start|stop|restart|status  服务管理"
-        echo "  xctl log                        查看日志"
+        echo "用法: xset           交互式选单"
+        echo "      xset info                      查看配置 + 全部节点链接"
+        echo "      xset reip <IP1> <IP2> ...      快捷替换IP池"
+        echo "      xset reip                      粘贴整页优选IP页面 (连续两次回车结束)"
+        echo "      xset reip -f <文件>            从文件读取并提取IP"
+        echo "      xset setips <IP>               追加单个IP"
+        echo "      xset setport|setpath|setdomain <值>"
+        echo "      xset newuuid|start|stop|restart|status|log"
         ;;
 esac
 XEOF
-sed -i 's/\r$//' /usr/local/bin/xctl
-chmod 755 /usr/local/bin/xctl
-
-# ===== [6/6] 启动 =====
-echo -e "${YELLOW}[6/6] 启动服务...${PLAIN}"
-rc-update add xray default
-rc-service xray stop 2>/dev/null || true
-rc-service xray start
-sleep 2
-rc-service xray status || true
-
-# 监听验证
-if ss -tln 2>/dev/null | grep -q ":${VPORT} " || netstat -tln 2>/dev/null | grep -q ":${VPORT} "; then
-    echo -e "${GREEN}✔ 端口 ${VPORT}/TCP 监听正常${PLAIN}"
-else
-    echo -e "${RED}⚠ 未检测到 ${VPORT} 监听, 查看日志: xctl log${PLAIN}"
-fi
-
-echo -e "\n${GREEN}========================================================${PLAIN}"
-echo -e "${GREEN}🎉 VLESS+WS 部署完成！${PLAIN}"
-echo -e " 端口   : ${VPORT}/TCP"
-echo -e " UUID   : ${UUID}"
-echo -e " WS路径 : ${WSPATH}"
-echo -e " 管理   : xctl info / replips / setips / setport / setpath / setdomain / restart / log"
-echo -e "${GREEN}========================================================${PLAIN}"
-echo -e "${YELLOW}[Cloudflare 设置清单]${PLAIN}"
-echo -e "  1. DNS: AAAA 记录 -> 2001:470:1f12:465::354 , 开小黄云(已代理)"
-echo -e "  2. SSL/TLS: 加密模式 = 弹性"
-echo -e "  3. 规则 > Origin Rules > 新建规则:"
-echo -e "     匹配: 主机名 = 你的域名"
-echo -e "     目标端口改写为: ${VPORT}"
-echo -e "  4. NAT 面板: 转发 外部${VPORT}/TCP -> 容器${VPORT}/TCP (同端口最省事)"
-echo -e "  5. 客户端: 连 域名:443, VLESS+WS+TLS, path=${WSPATH}"
-echo -e "${YELLOW}[优选 IP 快捷更新]${PLAIN}"
-echo -e "  · xctl replips                     粘贴 cf.vvhan.com 整页, 连续两次回车结束, 自动只留IP并输出新链接"
-echo -e "  · xctl replips 1.2.3.4 5.6.7.8     命令行直接替换"
-echo -e "  · xctl replips -f /tmp/ips.txt     从文件导入"
-echo -e "  · 更换IP池无需重启 xray, 换完即用; 旧列表自动备份为 cdn_ips.txt.bak"
-echo -e "${YELLOW}[别忘了] 先 warp o 关掉 WARP 全局再测试!${PLAIN}"
-echo -e "${GREEN}========================================================${PLAIN}"
-xctl info
+sed -i 's/\r$//' /usr/local/bin/xset
+chmod 755 /usr/local/bin/xset
+echo "✔ xset 已更新 (含交互式选单), 直接输入: xset"
