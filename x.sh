@@ -1,6 +1,6 @@
 #!/bin/sh
 # =========================================================================
-# Xray VLESS+WebSocket Alpine 一键部署脚本 (优选IP批量节点版 · 完全修改版)
+# Xray VLESS+WebSocket Alpine 一键部署脚本 (优选IP批量节点版 · 最终整合版)
 # 用途: IPv4被墙时借 Cloudflare CDN 接收入站 (NAT VPS / LXC 适用)
 # 架构: 客户端 -> CF(:443, 优选IP入口) -> 本机VLESS+WS -> 出网
 #
@@ -11,7 +11,7 @@
 #   -d <域名>   你的 CF 域名 (填了会生成完整分享链接)
 #
 # 管理命令 (部署完成后, 直接输入 xset 进交互式选单):
-#   xset                            交互式选单
+#   xset                            交互式选单 (13项功能, 回车返回, q退出)
 #   xset info                       查看配置 + 输出全部节点链接
 #   xset reip <IP1> <IP2> ...       快捷替换整个IP池并输出新CDN链接
 #   xset reip                       粘贴整页优选IP页面, 自动只提取IP (连续两次回车结束)
@@ -74,8 +74,6 @@ rm -rf /tmp/xrayzip /tmp/xraybin
 echo -e "${CYAN}✔ Xray 已安装: $(/usr/local/bin/xray version | head -n1)${PLAIN}"
 
 # ===== [3.5/6] 常见 CF 入口 IP 备选池 =====
-# 注: 这些是通用示例 IP, 最有效的是用 https://cf.vvhan.com/ 实测结果,
-#     用 xset reip 粘贴整页快捷替换
 echo -e "${YELLOW}[3.5/6] 初始化优选 IP 列表 (可稍后用 xset reip 快捷更新)...${PLAIN}"
 if [ ! -s /etc/xray/cdn_ips.txt ]; then
 cat > /etc/xray/cdn_ips.txt <<'EOF'
@@ -460,6 +458,7 @@ esac
 XEOF
 sed -i 's/\r$//' /usr/local/bin/xset
 chmod 755 /usr/local/bin/xset
+rm -f /usr/local/bin/xctl 2>/dev/null || true   # 清理旧版命令, 避免混淆
 
 # ===== [6/6] 启动 =====
 echo -e "${YELLOW}[6/6] 启动服务...${PLAIN}"
