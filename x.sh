@@ -2,7 +2,7 @@ cat > /usr/local/bin/xctl <<'XEOF'
 #!/bin/sh
 # ============================================================
 # xctl - Xray VLESS+WS 管理命令 (Alpine)
-# 新增: replips 快捷替換优选IP并输出全部CDN链接
+# 功能: replips 快捷替换优选IP(自动从整页文本抽取IP)并输出全部CDN链接
 # ============================================================
 INFO=/etc/xray/info.env
 CONF=/etc/xray/config.json
@@ -54,7 +54,7 @@ print_links() {
 
     echo ""
     echo -e "${YELLOW}提示: 所有节点 SNI/Host 均为 ${DOMAIN}, 仅入口不同; CF 按域名回源, 任选最快的使用${PLAIN}"
-    echo -e "${YELLOW}提示: 用 xctl replips 快捷替换整个IP池, xctl setips 追加单个IP${PLAIN}"
+    echo -e "${YELLOW}提示: xctl replips 可直接粘贴整页优选IP页面, 自动只留IP${PLAIN}"
     echo ""
 }
 
@@ -69,23 +69,43 @@ case "$1" in
     info) print_links ;;
 
     replips)
-        # 快捷替换整个IP池并输出全部链接
-        # 用法1: xctl replips 1.2.3.4 5.6.7.8 ...  (命令行直接替换)
-        # 用法2: xctl replips                       (交互式粘贴替换)
+        # 快捷替换整个IP池 (自动从任意文本中抽取IP地址)
+        # 用法1: xctl replips 1.2.3.4 5.6.7.8 ...   (命令行直接替换)
+        # 用法2: xctl replips                        (粘贴整页文本, 自动只留IP)
+        # 用法3: xctl replips -f /path/file.txt      (从文件读取)
         BAK="${IPLIST}.bak"
         [ -s "$IPLIST" ] && cp "$IPLIST" "$BAK"
 
-        if [ -n "$2" ]; then
-            printf '%s\n' "$@" > "$IPLIST"
+        if [ "$2" = "-f" ] && [ -s "$3" ]; then
+            SRC="$3"
+        elif [ -n "$2" ]; then
+            printf '%s\n' "$@" > /tmp/replips_raw.txt
+            SRC="/tmp/replips_raw.txt"
         else
-            echo "粘贴新 IP 列表 (每行一个, 结束按 Ctrl+D, 旧列表已备份到 ${BAK}):"
-            cat > "$IPLIST"
+            echo "粘贴页面内容 (整页复制即可, 脚本自动只留IP, 结束按 Ctrl+D):"
+            cat > /tmp/replips_raw.txt
+            SRC="/tmp/replips_raw.txt"
         fi
 
-        clean_iplist
+        # 核心清洗: 从混杂文本中抽取所有 IPv4/IPv6, 去空行/注释/去重
+        TMP=$(mktemp)
+        {
+            # IPv4 (含混在文字中的)
+            grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "$SRC" 2>/dev/null
+            # IPv6 (简化匹配: 含冒号的十六进制段, 排除时间戳如 12:15)
+            grep -oE '\b([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}\b' "$SRC" 2>/dev/null \
+                | grep -vE '^[0-9]{1,2}:[0-9]{2}$'
+        } | grep -Ev '^(0\.0\.0\.0|127\.|255\.|8\.8\.8\.8$|1\.1\.1\.1$)' \
+          | awk '!seen[$0]++' > "$TMP"
 
-        [ -s "$IPLIST" ] || { echo -e "${RED}列表为空, 已还原备份${PLAIN}"; mv "$BAK" "$IPLIST"; exit 1; }
-        echo -e "${GREEN}✔ 已替换为 $(grep -c . "$IPLIST") 条 IP (旧列表备份: ${BAK})${PLAIN}"
+        [ -s "$TMP" ] || { echo -e "${RED}未从输入中提取到任何IP, 已保留原列表${PLAIN}"; rm -f "$TMP" /tmp/replips_raw.txt; exit 1; }
+        mv "$TMP" "$IPLIST"; chmod 600 "$IPLIST"
+        rm -f /tmp/replips_raw.txt
+
+        echo -e "${GREEN}✔ 已从文本中提取 $(grep -c . "$IPLIST") 条 IP (旧列表备份: ${BAK})${PLAIN}"
+        echo -e "${YELLOW}提取结果:${PLAIN}"
+        cat "$IPLIST"
+        echo ""
         print_links
     ;;
 
@@ -151,8 +171,9 @@ case "$1" in
     *)
         echo "用法:"
         echo "  xctl info                       查看配置 + 全部节点链接"
-        echo "  xctl replips <IP1> <IP2> ...    快捷替换整个IP池并输出新CDN链接"
-        echo "  xctl replips                    交互式粘贴替换整个IP池"
+        echo "  xctl replips <IP1> <IP2> ...    快捷替换IP池并输出新CDN链接"
+        echo "  xctl replips                    粘贴整页优选IP页面, 自动只提取IP"
+        echo "  xctl replips -f <文件>          从文件读取并提取IP"
         echo "  xctl setips <IP>                追加单个IP"
         echo "  xctl setport <端口>             修改监听端口"
         echo "  xctl setpath /xx                修改WS路径"
@@ -165,4 +186,4 @@ esac
 XEOF
 sed -i 's/\r$//' /usr/local/bin/xctl
 chmod 755 /usr/local/bin/xctl
-echo "✔ xctl 已更新, 测试: xctl replips"
+echo "✔ xctl 已更新完成, 可直接测试: xctl replips"
