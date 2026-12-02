@@ -1,5 +1,7 @@
-# Xray XHTTP
+# CF CDN + Xray XHTTP
 CF CDN + Xray XHTTP
+
+運行環境:alpine
 
 VPS 一鍵安裝
 
