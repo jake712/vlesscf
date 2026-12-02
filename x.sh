@@ -1,13 +1,18 @@
 #!/bin/sh
 # =========================================================================
-# Xray VLESS+WebSocket Alpine 一键部署脚本 (优选IP批量节点版 · 最终整合版)
+# Xray VLESS+XHTTP Alpine 一键部署脚本 (优选IP批量节点版 · 最终整合版)
 # 用途: IPv4被墙时借 Cloudflare CDN 接收入站 (NAT VPS / LXC 适用)
-# 架构: 客户端 -> CF(:443, 优选IP入口) -> 本机VLESS+WS -> 出网
+# 架构: 客户端 -> CF(:443, 优选IP入口) -> 本机VLESS+XHTTP -> 出网
+#
+# ⚠ XHTTP 需要 Xray-core v24.9.30 或更高 (本脚本自动拉取 latest, 已满足)
+#   · 服务端 mode=auto, 自动兼容 packet-up / stream-up / stream-one
+#   · 客户端默认 mode=packet-up, CF 免费版场景兼容性最好
+#   · 无需 nginx/Caddy 反代, Xray 直接监听即可被 CF 接入
 #
 # 选项:
 #   -p <端口>   Xray 监听端口 (默认 2053; NAT VPS 建议用转发范围内端口)
 #   -u <UUID>   自定义 UUID (默认自动生成)
-#   -w <路径>   自定义 WS 路径 (默认随机)
+#   -w <路径>   自定义 XHTTP 路径 (默认随机)
 #   -d <域名>   你的 CF 域名 (填了会生成完整分享链接)
 #
 # 管理命令 (部署完成后, 直接输入 xset 进交互式选单):
@@ -29,7 +34,7 @@ while getopts "p:u:w:d:h" opt; do
         u) CUUID=$OPTARG ;;
         w) CPATH=$OPTARG ;;
         d) CDOMAIN=$OPTARG ;;
-        h) echo "用法: $0 [-p 端口] [-u UUID] [-w WS路径] [-d 你的CF域名]"; exit 0 ;;
+        h) echo "用法: $0 [-p 端口] [-u UUID] [-w XHTTP路径] [-d 你的CF域名]"; exit 0 ;;
         *) echo "未知选项"; exit 1 ;;
     esac
 done
@@ -37,7 +42,7 @@ done
 [ "$(id -u)" = "0" ] || { echo -e "${RED}请用 root 运行${PLAIN}"; exit 1; }
 command -v apk >/dev/null 2>&1 || { echo -e "${RED}仅支持 Alpine Linux${PLAIN}"; exit 1; }
 
-echo -e "${GREEN}=== Xray VLESS+WS 部署开始 (Alpine / NAT VPS / CF CDN) ===${PLAIN}"
+echo -e "${GREEN}=== Xray VLESS+XHTTP 部署开始 (Alpine / NAT VPS / CF CDN) ===${PLAIN}"
 
 # ===== [1/6] 依赖 =====
 echo -e "${YELLOW}[1/6] 安装依赖...${PLAIN}"
@@ -48,15 +53,15 @@ apk update -q
 apk add --no-cache curl unzip openrc
 
 # ===== [2/6] 参数生成 =====
-echo -e "${YELLOW}[2/6] 生成端口 / UUID / WS路径...${PLAIN}"
+echo -e "${YELLOW}[2/6] 生成端口 / UUID / XHTTP路径...${PLAIN}"
 VPORT="${CPORT:-2053}"
 UUID="${CUUID:-$(cat /proc/sys/kernel/random/uuid)}"
 WSPATH="${CPATH:-/$(head -c 8 /dev/urandom | cksum | awk '{print $1}')}"
 case "$WSPATH" in */) WSPATH="${WSPATH%/}" ;; esac
-echo -e "${CYAN}✔ 端口: ${VPORT} (TCP) | UUID: ${UUID} | WS路径: ${WSPATH}${PLAIN}"
+echo -e "${CYAN}✔ 端口: ${VPORT} (TCP) | UUID: ${UUID} | XHTTP路径: ${WSPATH}${PLAIN}"
 
 # ===== [3/6] 下载 Xray-core =====
-echo -e "${YELLOW}[3/6] 下载 Xray-core...${PLAIN}"
+echo -e "${YELLOW}[3/6] 下载 Xray-core (latest, 内置 XHTTP)...${PLAIN}"
 ARCH=$(uname -m); case "$ARCH" in aarch64|arm64) XA="arm64-v8a" ;; *) XA="64" ;; esac
 XURL="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-${XA}.zip"
 rm -rf /tmp/xrayzip /tmp/xraybin
@@ -71,6 +76,13 @@ unzip -qo /tmp/xrayzip -d /tmp/xraybin
 mv /tmp/xraybin/xray /usr/local/bin/xray
 chmod 755 /usr/local/bin/xray
 rm -rf /tmp/xrayzip /tmp/xraybin
+
+# 版本检查: XHTTP 自 v24.9.30 起稳定
+XVER=$(/usr/local/bin/xray version | head -n1 | awk '{print $2}')
+case "$XVER" in
+    v2[0-3].*|v24.[0-8].*|v24.9.[0-9]|v24.9.1[0-9]|v24.9.2[0-9])
+        echo -e "${RED}⚠ 当前 Xray ${XVER} 版本过低, XHTTP 可能异常, 建议手动升级${PLAIN}" ;;
+esac
 echo -e "${CYAN}✔ Xray 已安装: $(/usr/local/bin/xray version | head -n1)${PLAIN}"
 
 # ===== [3.5/6] 常见 CF 入口 IP 备选池 =====
@@ -93,8 +105,8 @@ EOF
 fi
 chmod 600 /etc/xray/cdn_ips.txt
 
-# ===== [4/6] 配置文件 (VLESS+WS, 无TLS, TLS由CF终结) =====
-echo -e "${YELLOW}[4/6] 写入配置...${PLAIN}"
+# ===== [4/6] 配置文件 (VLESS+XHTTP, 无TLS, TLS由CF终结) =====
+echo -e "${YELLOW}[4/6] 写入配置 (VLESS+XHTTP)...${PLAIN}"
 cat > /etc/xray/config.json <<EOF
 {
   "log": {
@@ -114,8 +126,16 @@ cat > /etc/xray/config.json <<EOF
         "decryption": "none"
       },
       "streamSettings": {
-        "network": "ws",
-        "wsSettings": { "path": "${WSPATH}" }
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "${WSPATH}",
+          "mode": "auto"
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": ["http", "tls"],
+        "routeOnly": false
       }
     }
   ],
@@ -140,7 +160,7 @@ echo -e "${YELLOW}[5/6] 写入服务单元与管理命令...${PLAIN}"
 cat > /etc/init.d/xray <<'SEOF'
 #!/sbin/openrc-run
 name="xray"
-description="Xray VLESS+WS server"
+description="Xray VLESS+XHTTP server"
 command="/usr/local/bin/xray"
 command_args="run -c /etc/xray/config.json"
 command_background="yes"
@@ -156,7 +176,7 @@ chmod +x /etc/init.d/xray
 cat > /usr/local/bin/xset <<'XEOF'
 #!/bin/sh
 # ============================================================
-# xset - Xray VLESS+WS 管理命令 (Alpine)
+# xset - Xray VLESS+XHTTP 管理命令
 # 直接运行 xset 显示交互式选单; 子命令用法照旧
 # reip: 快捷替换优选IP(支持粘贴整页自动抽取IP), 连续两次回车结束
 # ============================================================
@@ -169,17 +189,21 @@ GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; RED='\033[0;31m'; PL
 [ -f "$INFO" ] || { echo "请先运行部署脚本"; exit 1; }
 . "$INFO"
 
+# XHTTP 客户端模式: packet-up (CF 兼容最好) / stream-up / stream-one / auto
+XMODE="${XMODE:-packet-up}"
+
 make_link() {
-    echo "vless://${UUID}@$1:443?encryption=none&security=tls&sni=${DOMAIN}&fp=chrome&type=ws&host=${DOMAIN}&path=${WSPATH}#$2"
+    echo "vless://${UUID}@$1:443?encryption=none&security=tls&sni=${DOMAIN}&fp=chrome&alpn=h2%2Chttp%2F1.1&type=xhttp&host=${DOMAIN}&path=${WSPATH}&mode=${XMODE}#$2"
 }
 
 print_links() {
     echo ""
     echo -e "${GREEN}=== 当前配置 ===${PLAIN}"
-    echo -e " 端口   : ${CYAN}${VPORT}${PLAIN} (TCP, CF Origin Rules 目标端口)"
-    echo -e " UUID   : ${CYAN}${UUID}${PLAIN}"
-    echo -e " WS路径 : ${CYAN}${WSPATH}${PLAIN}"
-    echo -e " 域名   : ${CYAN}${DOMAIN}${PLAIN}"
+    echo -e " 端口       : ${CYAN}${VPORT}${PLAIN} (TCP, CF Origin Rules 目标端口)"
+    echo -e " UUID       : ${CYAN}${UUID}${PLAIN}"
+    echo -e " XHTTP 路径 : ${CYAN}${WSPATH}${PLAIN}"
+    echo -e " 域名       : ${CYAN}${DOMAIN}${PLAIN}"
+    echo -e " 客户端模式 : ${CYAN}${XMODE}${PLAIN} (服务端 auto 全兼容)"
     if [ "$DOMAIN" = "YOUR_CF_DOMAIN" ]; then
         echo -e "${YELLOW}  ⚠ 尚未设置域名, 用 xset setdomain <域名> 补填${PLAIN}"
     fi
@@ -203,7 +227,8 @@ print_links() {
         echo -e "${YELLOW}⚠ 未找到 ${IPLIST}, 用 xset reip 或 xset setips 添加优选 IP${PLAIN}"
     fi
     echo ""
-    echo -e "${YELLOW}提示: 所有节点 SNI/Host 均为 ${DOMAIN}, 仅入口不同; 换IP池无需重启xray${PLAIN}"
+    echo -e "${YELLOW}提示: 所有节点 SNI/Host/Path 均为 ${DOMAIN}${WSPATH}, 仅入口 IP 不同; 换IP池无需重启xray${PLAIN}"
+    echo -e "${YELLOW}提示: 默认 mode=packet-up (CF 兼容最好); 改 stream-up 可 export XMODE=stream-up 后再跑 xset info${PLAIN}"
     echo -e "${YELLOW}提示: xset reip 可直接粘贴整页优选IP页面, 连续两次回车结束${PLAIN}"
     echo ""
 }
@@ -214,7 +239,6 @@ clean_iplist() {
     chmod 600 "$IPLIST"
 }
 
-# 多行读取: 连续两次回车结束, 单个空行跳过继续
 read_multiline() {
     : > "$1"
     EMPTY=0
@@ -229,7 +253,6 @@ read_multiline() {
     done
 }
 
-# IP提取清洗: $1=源文件, 输出到标准输出
 extract_ips() {
     {
         grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' "$1" 2>/dev/null
@@ -239,11 +262,10 @@ extract_ips() {
       | awk '!seen[$0]++'
 }
 
-# ---------- 交互式选单 ----------
 show_menu() {
     echo ""
     echo -e "${GREEN}========================================${PLAIN}"
-    echo -e "${GREEN}   Xray VLESS+WS 管理选单  (xset)${PLAIN}"
+    echo -e "${GREEN}   Xray VLESS+XHTTP 管理选单  (xset)${PLAIN}"
     echo -e "${GREEN}========================================${PLAIN}"
     echo -e " 端口: ${CYAN}${VPORT}${PLAIN}  域名: ${CYAN}${DOMAIN}${PLAIN}  IP池: ${CYAN}$( [ -s "$IPLIST" ] && grep -c . "$IPLIST" || echo 0 ) 条${PLAIN}"
     echo -e "${GREEN}----------------------------------------${PLAIN}"
@@ -252,7 +274,7 @@ show_menu() {
     echo -e " ${CYAN}3${PLAIN}) 手动输入IP替换IP池     (reip <IP>)"
     echo -e " ${CYAN}4${PLAIN}) 追加单个IP             (setips)"
     echo -e " ${CYAN}5${PLAIN}) 修改监听端口           (setport)"
-    echo -e " ${CYAN}6${PLAIN}) 修改WS路径             (setpath)"
+    echo -e " ${CYAN}6${PLAIN}) 修改XHTTP路径          (setpath)"
     echo -e " ${CYAN}7${PLAIN}) 设置CF域名             (setdomain)"
     echo -e " ${CYAN}8${PLAIN}) 重新生成UUID           (newuuid)"
     echo -e " ${CYAN}9${PLAIN}) 启动服务               (start)"
@@ -265,7 +287,6 @@ show_menu() {
     printf "请选择 [0-13]: "
 }
 
-# 选单项2: reip 交互 (粘贴整页 / 手动输入 / 文件导入)
 menu_reip() {
     echo ""
     echo -e "${YELLOW}[1] 粘贴整页优选IP页面 (自动抽取IP)${PLAIN}"
@@ -309,7 +330,7 @@ ask() {
 }
 
 case "$1" in
-    "")  # ---- 无参数: 交互式选单循环 ----
+    "")
         while true; do
             show_menu
             read -r choice
@@ -327,7 +348,7 @@ case "$1" in
                     [ -n "$ip" ] && xset setips "$ip" || echo -e "${RED}未输入IP${PLAIN}"
                     ;;
                 5) p=$(ask "新端口: "); [ -n "$p" ] && xset setport "$p" ;;
-                6) p=$(ask "新WS路径(如/abc): "); [ -n "$p" ] && xset setpath "$p" ;;
+                6) p=$(ask "新XHTTP路径(如/abc): "); [ -n "$p" ] && xset setpath "$p" ;;
                 7) p=$(ask "CF域名: "); [ -n "$p" ] && xset setdomain "$p" ;;
                 8) xset newuuid ;;
                 9) xset start ;;
@@ -348,9 +369,6 @@ case "$1" in
     info) print_links ;;
 
     reip|replips)
-        # 用法1: xset reip 1.2.3.4 5.6.7.8 ... (命令行直接替换)
-        # 用法2: xset reip                     (粘贴整页文本, 连续两次回车结束)
-        # 用法3: xset reip -f /path/file.txt   (从文件读取)
         BAK="${IPLIST}.bak"
         [ -s "$IPLIST" ] && cp "$IPLIST" "$BAK"
 
@@ -358,7 +376,6 @@ case "$1" in
             SRC="$3"
         elif [ -n "$2" ]; then
             printf '%s\n' "$@" > /tmp/reip_raw.txt
-            # 先检查参数里是否含IP
             if [ -z "$(extract_ips /tmp/reip_raw.txt | head -n1)" ]; then
                 echo -e "${YELLOW}⚠ 参数中未检测到IP (可能整页误粘到命令行), 自动切换为粘贴模式${PLAIN}"
                 echo "粘贴页面内容 (整页复制即可, 连续按两次回车结束):"
@@ -373,7 +390,6 @@ case "$1" in
 
         TMP=$(mktemp)
         extract_ips "$SRC" > "$TMP"
-
         [ -s "$TMP" ] || { echo -e "${RED}未从输入中提取到任何IP, 已保留原列表${PLAIN}"; rm -f "$TMP" /tmp/reip_raw.txt; exit 1; }
         mv "$TMP" "$IPLIST"; chmod 600 "$IPLIST"
         rm -f /tmp/reip_raw.txt
@@ -418,7 +434,7 @@ case "$1" in
         sed -i "s|\"path\": \"${WSPATH}\"|\"path\": \"$2\"|" "$CONF"
         sed -i "s|^WSPATH=.*|WSPATH=$2|" "$INFO"; . "$INFO"
         rc-service xray restart
-        echo -e "${GREEN}✔ WS路径已更新${PLAIN}"; print_links
+        echo -e "${GREEN}✔ XHTTP 路径已更新${PLAIN}"; print_links
     ;;
 
     setdomain)
@@ -458,7 +474,7 @@ esac
 XEOF
 sed -i 's/\r$//' /usr/local/bin/xset
 chmod 755 /usr/local/bin/xset
-rm -f /usr/local/bin/xctl 2>/dev/null || true   # 清理旧版命令, 避免混淆
+rm -f /usr/local/bin/xctl 2>/dev/null || true
 
 # ===== [6/6] 启动 =====
 echo -e "${YELLOW}[6/6] 启动服务...${PLAIN}"
@@ -476,11 +492,13 @@ else
 fi
 
 echo -e "\n${GREEN}========================================================${PLAIN}"
-echo -e "${GREEN}🎉 VLESS+WS 部署完成！${PLAIN}"
-echo -e " 端口   : ${VPORT}/TCP"
-echo -e " UUID   : ${UUID}"
-echo -e " WS路径 : ${WSPATH}"
-echo -e " 管理   : 输入 xset 进交互式选单 (推荐)"
+echo -e "${GREEN}🎉 VLESS+XHTTP 部署完成！${PLAIN}"
+echo -e " 端口       : ${VPORT}/TCP"
+echo -e " UUID       : ${UUID}"
+echo -e " XHTTP 路径 : ${WSPATH}"
+echo -e " 服务端模式 : auto (兼容全部客户端模式)"
+echo -e " 客户端模式 : packet-up (默认, CF 兼容最好)"
+echo -e " 管理       : 输入 xset 进交互式选单 (推荐)"
 echo -e "${GREEN}========================================================${PLAIN}"
 echo -e "${YELLOW}[Cloudflare 设置清单]${PLAIN}"
 echo -e "  1. DNS: AAAA 记录 -> 你的IPv6 , 开小黄云(已代理)"
@@ -489,7 +507,12 @@ echo -e "  3. 规则 > Origin Rules > 新建规则:"
 echo -e "     匹配: 主机名 = 你的域名"
 echo -e "     目标端口改写为: ${VPORT}"
 echo -e "  4. NAT 面板: 转发 外部${VPORT}/TCP -> 容器${VPORT}/TCP (同端口最省事)"
-echo -e "  5. 客户端: 连 域名:443, VLESS+WS+TLS, path=${WSPATH}"
+echo -e "  5. 客户端: 连 域名:443, VLESS+XHTTP+TLS, path=${WSPATH}, mode=packet-up"
+echo -e "${YELLOW}[XHTTP vs WS 关键差异]${PLAIN}"
+echo -e "  · XHTTP 用普通 HTTP/2 / HTTP/1.1 请求传输, 不依赖 WebSocket Upgrade"
+echo -e "  · 抗主动探测更强, 原生支持 HTTP/3 / QUIC 经 CDN"
+echo -e "  · 服务端 auto 自动协商 packet-up / stream-up / stream-one"
+echo -e "  · 客户端 mode 取值: packet-up (CF 推荐) / stream-up / stream-one / auto"
 echo -e "${YELLOW}[优选 IP 快捷更新]${PLAIN}"
 echo -e "  · xset reip                     粘贴 cf.vvhan.com 整页, 连续两次回车结束, 自动只留IP"
 echo -e "  · xset reip 1.2.3.4 5.6.7.8     命令行直接替换"
