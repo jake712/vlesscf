@@ -22,4 +22,4 @@ wget -qO- https://raw.githubusercontent.com/jake712/vlesscf/main/x.sh | sh -s --
 | 服務管理 | `start` / `stop` / `restart` / `status` / `log` | OpenRC |
 
 
-
+youtube:https://youtu.be/TUNCVJnH4gY
