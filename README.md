@@ -24,7 +24,4 @@ wget -qO- https://raw.githubusercontent.com/jake712/vlesscf/main/x.sh | sh -s --
 
 youtube:https://youtu.be/TUNCVJnH4gY
 
-```
-#測試中加速代碼
-wget -qO- https://raw.githubusercontent.com/jake712/vlesscf/main/speedup.sh | sh -s -- 
-```
+
