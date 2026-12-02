@@ -1,4 +1,4 @@
-# vlesscf
+# Xray XHTTP
 CF CDN + Xray XHTTP
 
 VPS 一鍵安裝
